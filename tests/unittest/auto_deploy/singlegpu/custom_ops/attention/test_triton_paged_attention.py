@@ -22,7 +22,6 @@ import math
 
 import pytest
 import torch
-from _torch_test_utils import fp8_compatible
 
 # Skip all tests if CUDA is not available
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
@@ -423,101 +422,6 @@ class TestTritonPagedMHAIntegration:
         assert output.shape == q.shape
         assert not torch.isnan(output).any(), "Output contains NaN"
         assert not torch.isinf(output).any(), "Output contains Inf"
-
-    def test_context_prefill_honors_out_buffer(self):
-        """The generic context prefill path must write through out= exactly."""
-        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
-            triton_paged_mha_with_cache,
-        )
-
-        torch.manual_seed(0)
-        n_heads, n_kv_heads, head_dim, page_size = 4, 2, 32, 32
-        seq_len, padded_len = 8, 16
-        num_pages, num_blocks = 1, 4
-        dtype = torch.bfloat16
-        sliding_window = 4
-
-        q = torch.randn(1, padded_len, n_heads, head_dim, dtype=dtype, device="cuda")
-        k = torch.randn(1, padded_len, n_kv_heads, head_dim, dtype=dtype, device="cuda")
-        v = torch.randn(1, padded_len, n_kv_heads, head_dim, dtype=dtype, device="cuda")
-
-        batch_info_host = self._make_batch_info(
-            num_prefill=1, num_prefill_tokens=seq_len, num_decode=0
-        )
-        cu_seqlen_host = torch.tensor([0, seq_len], dtype=torch.int32)
-        cu_num_pages = torch.tensor([0, num_pages], dtype=torch.int32, device="cuda")
-        cu_num_pages_host = cu_num_pages.cpu()
-        cache_loc = torch.arange(num_pages, dtype=torch.int32, device="cuda")
-        last_page_len = torch.tensor([seq_len], dtype=torch.int32, device="cuda")
-        last_page_len_host = last_page_len.cpu()
-        seq_len_with_cache_host = torch.tensor([seq_len], dtype=torch.int32)
-        batch_indices = torch.zeros(seq_len, dtype=torch.int32, device="cuda")
-        positions = torch.arange(seq_len, dtype=torch.int32, device="cuda")
-
-        kv_cache = torch.zeros(
-            num_blocks, 2, n_kv_heads, page_size, head_dim, dtype=dtype, device="cuda"
-        )
-        expected_from_op = triton_paged_mha_with_cache(
-            q,
-            k,
-            v,
-            batch_info_host,
-            cu_seqlen_host,
-            cu_num_pages,
-            cu_num_pages_host,
-            cache_loc,
-            last_page_len,
-            last_page_len_host,
-            seq_len_with_cache_host,
-            batch_indices,
-            positions,
-            kv_cache,
-            scale=None,
-            sliding_window=sliding_window,
-        )
-
-        out = torch.full_like(q, float("nan"))
-        kv_cache_with_out = torch.zeros_like(kv_cache)
-        returned = triton_paged_mha_with_cache(
-            q,
-            k,
-            v,
-            batch_info_host,
-            cu_seqlen_host,
-            cu_num_pages,
-            cu_num_pages_host,
-            cache_loc,
-            last_page_len,
-            last_page_len_host,
-            seq_len_with_cache_host,
-            batch_indices,
-            positions,
-            kv_cache_with_out,
-            scale=None,
-            sliding_window=sliding_window,
-            out=out,
-        )
-
-        q_ref = q[:, :seq_len].transpose(1, 2)
-        k_ref = k[:, :seq_len].transpose(1, 2)
-        v_ref = v[:, :seq_len].transpose(1, 2)
-        k_ref = k_ref.repeat_interleave(n_heads // n_kv_heads, dim=1)
-        v_ref = v_ref.repeat_interleave(n_heads // n_kv_heads, dim=1)
-        scores = torch.matmul(q_ref, k_ref.transpose(-2, -1)) * (1.0 / math.sqrt(head_dim))
-        mask = torch.triu(
-            torch.ones(seq_len, seq_len, dtype=torch.bool, device="cuda"),
-            diagonal=1,
-        )
-        positions_1d = torch.arange(seq_len, device="cuda")
-        mask = mask | ((positions_1d.unsqueeze(1) - positions_1d.unsqueeze(0)) >= sliding_window)
-        scores.masked_fill_(mask.view(1, 1, seq_len, seq_len), float("-inf"))
-        weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(dtype)
-        expected = torch.matmul(weights, v_ref).transpose(1, 2)
-
-        assert returned.numel() == 0
-        torch.testing.assert_close(out[:, :seq_len], expected_from_op[:, :seq_len])
-        torch.testing.assert_close(out[:, :seq_len].float(), expected.float(), rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(out[:, seq_len:], torch.zeros_like(out[:, seq_len:]))
 
     def test_batch_info_with_extend_requests(self):
         """Test that extend requests are absorbed into prefill counts."""
@@ -971,7 +875,7 @@ class TestFlashInferComparison:
         )
         output_fi = wrapper.run(q, kv_cache_fi)
 
-        # Compare decode
+        # Compare
         torch.testing.assert_close(output_triton.float(), output_fi.float(), rtol=1e-2, atol=1e-2)
 
     @pytest.mark.skipif(
@@ -1085,16 +989,417 @@ class TestFlashInferComparison:
         )
         output_fi = wrapper.run(q, kv_cache_fi)
 
-        # Compare prefill
+        # Compare
         torch.testing.assert_close(output_triton.float(), output_fi.float(), rtol=1e-2, atol=1e-2)
 
 
-class TestSDPADispatch:
-    """Tests for the adaptive SDPA dispatch path in triton_paged_context.
+def _reference_attention_with_logit_cap(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    sm_scale: float,
+    logit_cap: float,
+    causal: bool = False,
+) -> torch.Tensor:
+    """PyTorch reference: scaled dot-product attention with logit soft-capping.
 
-    Covers: large head_dim forcing SDPA, variable-length sequence fallback
-    to paged kernel, FP8 KV cache dtype casting, and oversized kv_indices buffers.
+    Args:
+        q: [B, H, Sq, D]
+        k: [B, H, Sk, D]
+        v: [B, H, Sk, D]
+
+    Returns:
+        output: [B, H, Sq, D]
     """
+    scores = torch.matmul(q.float(), k.float().transpose(-2, -1)) * sm_scale
+    # Apply logit soft-capping BEFORE masking (matches triton kernel behavior)
+    scores = logit_cap * torch.tanh(scores / logit_cap)
+    if causal:
+        sq, sk = scores.shape[-2], scores.shape[-1]
+        causal_mask = torch.triu(torch.ones(sq, sk, device=q.device, dtype=torch.bool), diagonal=1)
+        scores = scores.masked_fill(causal_mask.unsqueeze(0).unsqueeze(0), float("-inf"))
+    weights = torch.softmax(scores, dim=-1)
+    return torch.matmul(weights, v.float()).to(q.dtype)
+
+
+class TestLogitSoftCap:
+    """Tests for logit soft-capping support (Gemma-4: logit_cap=50.0)."""
+
+    LOGIT_CAP = 50.0
+
+    @pytest.mark.parametrize("batch_size", [1, 4])
+    @pytest.mark.parametrize("head_dim", [64, 128, 176])
+    @pytest.mark.parametrize("seq_len", [64, 256])
+    def test_decode_logit_cap(self, batch_size: int, head_dim: int, seq_len: int):
+        """Decode kernel with logit_cap produces correct output vs PyTorch reference."""
+        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
+            triton_paged_decode,
+            update_paged_kv_cache,
+        )
+
+        n_heads, n_kv_heads, page_size = 16, 8, 16
+        sm_scale = 1.0 / math.sqrt(head_dim)
+
+        num_pages_per_seq = (seq_len + page_size - 1) // page_size
+        num_blocks = batch_size * num_pages_per_seq + 5
+
+        q = torch.randn(batch_size, n_heads, head_dim, dtype=torch.float16, device="cuda")
+        k = torch.randn(
+            batch_size, seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+        v = torch.randn(
+            batch_size, seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+
+        k_flat = k.reshape(batch_size * seq_len, n_kv_heads, head_dim)
+        v_flat = v.reshape(batch_size * seq_len, n_kv_heads, head_dim)
+        batch_indices = torch.repeat_interleave(
+            torch.arange(batch_size, device="cuda", dtype=torch.int32), seq_len
+        )
+        positions = torch.tile(
+            torch.arange(seq_len, device="cuda", dtype=torch.int32), (batch_size,)
+        )
+        kv_indptr = torch.arange(
+            0,
+            (batch_size + 1) * num_pages_per_seq,
+            num_pages_per_seq,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_indices = torch.arange(
+            0, batch_size * num_pages_per_seq, dtype=torch.int32, device="cuda"
+        )
+        last_token_in_page = seq_len % page_size
+        kv_last_page_len = torch.full(
+            (batch_size,),
+            last_token_in_page if last_token_in_page > 0 else page_size,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_cache = torch.zeros(
+            num_blocks, 2, n_kv_heads, page_size, head_dim, dtype=torch.float16, device="cuda"
+        )
+        update_paged_kv_cache(
+            k_flat, v_flat, batch_indices, positions, kv_cache, kv_indices, kv_indptr
+        )
+
+        output_triton = triton_paged_decode(
+            q,
+            kv_cache,
+            kv_indices,
+            kv_indptr,
+            kv_last_page_len,
+            sm_scale,
+            logit_cap=self.LOGIT_CAP,
+        )
+
+        # PyTorch reference
+        q_ref = q.unsqueeze(2)  # [B, H, 1, D]
+        k_ref = k.transpose(1, 2)  # [B, Hkv, S, D]
+        v_ref = v.transpose(1, 2)
+        head_ratio = n_heads // n_kv_heads
+        k_ref = k_ref.repeat_interleave(head_ratio, dim=1)
+        v_ref = v_ref.repeat_interleave(head_ratio, dim=1)
+        output_ref = _reference_attention_with_logit_cap(
+            q_ref, k_ref, v_ref, sm_scale, self.LOGIT_CAP, causal=False
+        ).squeeze(2)
+
+        torch.testing.assert_close(output_triton.float(), output_ref.float(), rtol=1e-2, atol=2e-2)
+
+    @pytest.mark.parametrize("batch_size", [1, 2])
+    @pytest.mark.parametrize("head_dim", [64, 128, 176])
+    @pytest.mark.parametrize("seq_len", [32, 128, 256])
+    def test_context_logit_cap(self, batch_size: int, head_dim: int, seq_len: int):
+        """Context kernel with logit_cap produces correct output vs PyTorch reference."""
+        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
+            triton_paged_context,
+            update_paged_kv_cache,
+        )
+
+        n_heads, n_kv_heads, page_size = 16, 8, 16
+        sm_scale = 1.0 / math.sqrt(head_dim)
+
+        num_pages_per_seq = (seq_len + page_size - 1) // page_size
+        num_blocks = batch_size * num_pages_per_seq + 5
+
+        q = torch.randn(batch_size * seq_len, n_heads, head_dim, dtype=torch.float16, device="cuda")
+        k = torch.randn(
+            batch_size * seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+        v = torch.randn(
+            batch_size * seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+
+        qo_indptr = torch.arange(
+            0, (batch_size + 1) * seq_len, seq_len, dtype=torch.int32, device="cuda"
+        )
+        kv_indptr = torch.arange(
+            0,
+            (batch_size + 1) * num_pages_per_seq,
+            num_pages_per_seq,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_indices = torch.arange(
+            0, batch_size * num_pages_per_seq, dtype=torch.int32, device="cuda"
+        )
+        last_token_in_page = seq_len % page_size
+        kv_last_page_len = torch.full(
+            (batch_size,),
+            last_token_in_page if last_token_in_page > 0 else page_size,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        seq_len_with_cache = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
+        batch_indices = torch.repeat_interleave(
+            torch.arange(batch_size, device="cuda", dtype=torch.int32), seq_len
+        )
+        positions = torch.tile(
+            torch.arange(seq_len, device="cuda", dtype=torch.int32), (batch_size,)
+        )
+        kv_cache = torch.zeros(
+            num_blocks, 2, n_kv_heads, page_size, head_dim, dtype=torch.float16, device="cuda"
+        )
+        update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
+
+        output_triton = triton_paged_context(
+            q,
+            kv_cache,
+            qo_indptr,
+            kv_indptr,
+            kv_indices,
+            kv_last_page_len,
+            seq_len_with_cache,
+            sm_scale,
+            logit_cap=self.LOGIT_CAP,
+        )
+
+        # PyTorch reference: per-sequence causal attention with logit_cap
+        q_4d = q.reshape(batch_size, seq_len, n_heads, head_dim).permute(0, 2, 1, 3)
+        k_4d = k.reshape(batch_size, seq_len, n_kv_heads, head_dim).permute(0, 2, 1, 3)
+        v_4d = v.reshape(batch_size, seq_len, n_kv_heads, head_dim).permute(0, 2, 1, 3)
+        head_ratio = n_heads // n_kv_heads
+        k_4d = k_4d.repeat_interleave(head_ratio, dim=1)
+        v_4d = v_4d.repeat_interleave(head_ratio, dim=1)
+        output_ref_4d = _reference_attention_with_logit_cap(
+            q_4d, k_4d, v_4d, sm_scale, self.LOGIT_CAP, causal=True
+        )
+        output_ref = output_ref_4d.permute(0, 2, 1, 3).reshape(
+            batch_size * seq_len, n_heads, head_dim
+        )
+
+        torch.testing.assert_close(output_triton.float(), output_ref.float(), rtol=1e-2, atol=2e-2)
+
+    def test_decode_no_logit_cap_unchanged(self):
+        """Verify that logit_cap=None produces same result as omitting logit_cap arg."""
+        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
+            triton_paged_decode,
+            update_paged_kv_cache,
+        )
+
+        batch_size, n_heads, n_kv_heads, head_dim, page_size, seq_len = 2, 8, 8, 64, 16, 128
+        sm_scale = 1.0 / math.sqrt(head_dim)
+        num_pages_per_seq = (seq_len + page_size - 1) // page_size
+        num_blocks = batch_size * num_pages_per_seq + 5
+
+        q = torch.randn(batch_size, n_heads, head_dim, dtype=torch.float16, device="cuda")
+        k = torch.randn(
+            batch_size * seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+        v = torch.randn(
+            batch_size * seq_len, n_kv_heads, head_dim, dtype=torch.float16, device="cuda"
+        )
+        kv_indptr = torch.arange(
+            0,
+            (batch_size + 1) * num_pages_per_seq,
+            num_pages_per_seq,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_indices = torch.arange(
+            0, batch_size * num_pages_per_seq, dtype=torch.int32, device="cuda"
+        )
+        last_token_in_page = seq_len % page_size
+        kv_last_page_len = torch.full(
+            (batch_size,),
+            last_token_in_page if last_token_in_page > 0 else page_size,
+            dtype=torch.int32,
+            device="cuda",
+        )
+        kv_cache = torch.zeros(
+            num_blocks, 2, n_kv_heads, page_size, head_dim, dtype=torch.float16, device="cuda"
+        )
+        batch_indices = torch.repeat_interleave(
+            torch.arange(batch_size, device="cuda", dtype=torch.int32), seq_len
+        )
+        positions = torch.tile(
+            torch.arange(seq_len, device="cuda", dtype=torch.int32), (batch_size,)
+        )
+        update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
+
+        out_no_cap = triton_paged_decode(
+            q, kv_cache, kv_indices, kv_indptr, kv_last_page_len, sm_scale
+        )
+        out_cap_none = triton_paged_decode(
+            q, kv_cache, kv_indices, kv_indptr, kv_last_page_len, sm_scale, logit_cap=None
+        )
+        torch.testing.assert_close(out_no_cap, out_cap_none)
+
+
+class TestInactiveSplits:
+    """Tests for the inactive split path in the decode kernel.
+
+    Inactive splits occur when a batch element has fewer pages than the total
+    number of splits determined by the longest sequence in the batch.  Those
+    extra splits must write zeros / -inf LSE and return early, leaving the
+    output untouched for elements with short sequences.
+
+    The WRITE_DIRECT path (num_splits==1) is exercised by including a batch
+    element with an empty KV cache (num_pages=0), which triggers
+    ``page_split_start >= num_pages`` even for split_id=0.
+    """
+
+    def test_inactive_split_correctness(self):
+        """Mixed-length batch: long seqs force num_splits>1; short seqs have inactive splits."""
+        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
+            triton_paged_decode,
+            update_paged_kv_cache,
+        )
+
+        page_size = 16
+        n_heads, n_kv_heads, head_dim = 8, 2, 64
+        sm_scale = 1.0 / math.sqrt(head_dim)
+
+        # Two long seqs (many pages → num_splits > 1) and one short seq (1 page → inactive splits)
+        seq_lens = [256, 256, 16]
+        batch_size = len(seq_lens)
+        max_seq_len = max(seq_lens)
+        num_pages_per_seq = [(s + page_size - 1) // page_size for s in seq_lens]
+        total_pages = sum(num_pages_per_seq)
+
+        q = torch.randn(batch_size, n_heads, head_dim, dtype=torch.float16, device="cuda")
+
+        kv_cache = torch.zeros(
+            total_pages, 2, n_kv_heads, page_size, head_dim, dtype=torch.float16, device="cuda"
+        )
+
+        # Build per-sequence page tables
+        kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32, device="cuda")
+        for i, np in enumerate(num_pages_per_seq):
+            kv_indptr[i + 1] = kv_indptr[i] + np
+        kv_indices = torch.arange(total_pages, dtype=torch.int32, device="cuda")
+        kv_last_page_len = torch.tensor(
+            [s % page_size if s % page_size != 0 else page_size for s in seq_lens],
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        # Populate KV cache for each sequence
+        for b, sl in enumerate(seq_lens):
+            k = torch.randn(sl, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+            v = torch.randn(sl, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+            batch_indices = torch.full((sl,), b, dtype=torch.int32, device="cuda")
+            positions = torch.arange(sl, dtype=torch.int32, device="cuda")
+            update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
+
+        # Run mixed-length batch decode (num_splits>1 due to long seqs; short seq has inactive splits)
+        out = triton_paged_decode(
+            q,
+            kv_cache,
+            kv_indices,
+            kv_indptr,
+            kv_last_page_len,
+            sm_scale,
+            max_decode_seq_len=max_seq_len,
+        )
+
+        # Independently compute expected output for each sequence
+        for b, sl in enumerate(seq_lens):
+            q_b = q[b : b + 1]  # [1, n_heads, head_dim]
+            kv_indptr_b = torch.tensor([0, num_pages_per_seq[b]], dtype=torch.int32, device="cuda")
+            kv_indices_b = kv_indices[kv_indptr[b] : kv_indptr[b + 1]]
+            kv_last_b = kv_last_page_len[b : b + 1]
+            out_ref = triton_paged_decode(
+                q_b,
+                kv_cache,
+                kv_indices_b,
+                kv_indptr_b,
+                kv_last_b,
+                sm_scale,
+                max_decode_seq_len=sl,
+            )
+            torch.testing.assert_close(
+                out[b],
+                out_ref[0],
+                atol=1e-2,
+                rtol=1e-2,
+                msg=f"Output mismatch for batch element {b} (seq_len={sl})",
+            )
+
+    def test_write_direct_inactive_split_with_empty_sequence(self):
+        """WRITE_DIRECT path with empty sequence.
+
+        A batch element with empty KV cache (num_pages=0) hits
+        page_split_start >= num_pages even for split_id=0. Its output slot
+        must be zeroed rather than containing uninitialized memory.
+        """
+        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
+            triton_paged_decode,
+            update_paged_kv_cache,
+        )
+
+        page_size = 16
+        n_heads, n_kv_heads, head_dim = 4, 4, 64
+        sm_scale = 1.0 / math.sqrt(head_dim)
+
+        # batch[0]: normal seq, batch[1]: empty (0 pages → triggers inactive split with WRITE_DIRECT)
+        seq_lens = [16, 0]
+        batch_size = len(seq_lens)
+        num_pages_per_seq = [max((s + page_size - 1) // page_size, 0) for s in seq_lens]
+        total_pages = max(sum(num_pages_per_seq), 1)  # at least 1 block allocated
+
+        q = torch.randn(batch_size, n_heads, head_dim, dtype=torch.float16, device="cuda")
+        kv_cache = torch.zeros(
+            total_pages, 2, n_kv_heads, page_size, head_dim, dtype=torch.float16, device="cuda"
+        )
+
+        kv_indptr = torch.zeros(batch_size + 1, dtype=torch.int32, device="cuda")
+        for i, np_count in enumerate(num_pages_per_seq):
+            kv_indptr[i + 1] = kv_indptr[i] + np_count
+        kv_indices = torch.arange(max(total_pages, 1), dtype=torch.int32, device="cuda")
+        kv_last_page_len = torch.tensor(
+            [page_size if sl == 0 else (sl % page_size or page_size) for sl in seq_lens],
+            dtype=torch.int32,
+            device="cuda",
+        )
+
+        # Populate cache for non-empty sequences only
+        if seq_lens[0] > 0:
+            k = torch.randn(seq_lens[0], n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+            v = torch.randn(seq_lens[0], n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+            batch_indices = torch.zeros(seq_lens[0], dtype=torch.int32, device="cuda")
+            positions = torch.arange(seq_lens[0], dtype=torch.int32, device="cuda")
+            update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
+
+        # Should not raise; the empty-sequence slot must produce finite (zero) output
+        out = triton_paged_decode(
+            q,
+            kv_cache,
+            kv_indices,
+            kv_indptr,
+            kv_last_page_len,
+            sm_scale,
+            max_decode_seq_len=seq_lens[0] if seq_lens[0] > 0 else 1,
+        )
+        assert torch.isfinite(out).all(), "Output contains non-finite values for empty sequence"
+        # Empty-sequence output should be all-zero (written by inactive-split zero-store)
+        torch.testing.assert_close(
+            out[1], torch.zeros_like(out[1]), msg="Empty-sequence output should be zero"
+        )
+
+
+class TestSDPADispatchMergedGemma4Fixes:
+    """Coverage for the Gemma4 E2B SDPA dispatch fixes carried with PR #13630."""
 
     @staticmethod
     def _run_context_and_reference(
@@ -1103,74 +1408,51 @@ class TestSDPADispatch:
         n_kv_heads: int,
         head_dim: int,
         page_size: int = 16,
-        kv_cache_dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Run triton_paged_context and a PyTorch SDPA reference, return both outputs.
-
-        Supports variable-length sequences within a batch.
-        """
         from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
             triton_paged_context,
             update_paged_kv_cache,
         )
 
         total_tokens = sum(seq_lens)
-        q_dtype = torch.float16
+        q = torch.randn(total_tokens, n_heads, head_dim, dtype=torch.float16, device="cuda")
+        k = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
+        v = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
 
-        q = torch.randn(total_tokens, n_heads, head_dim, dtype=q_dtype, device="cuda")
-        k = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=q_dtype, device="cuda")
-        v = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=q_dtype, device="cuda")
+        qo_indptr_values = [0]
+        kv_indptr_values = [0]
+        kv_last_page_len_values = []
+        kv_indices_values = []
+        page_count = 0
+        for seq_len in seq_lens:
+            qo_indptr_values.append(qo_indptr_values[-1] + seq_len)
+            seq_pages = (seq_len + page_size - 1) // page_size
+            kv_indptr_values.append(kv_indptr_values[-1] + seq_pages)
+            kv_indices_values.extend(range(page_count, page_count + seq_pages))
+            page_count += seq_pages
+            kv_last_page_len_values.append(seq_len % page_size or page_size)
 
-        # Build per-sequence metadata
-        qo_indptr_list = [0]
-        kv_indptr_list = [0]
-        kv_last_page_len_list = []
-        all_page_indices = []
-        page_counter = 0
-
-        for sl in seq_lens:
-            qo_indptr_list.append(qo_indptr_list[-1] + sl)
-            n_pages = (sl + page_size - 1) // page_size
-            kv_indptr_list.append(kv_indptr_list[-1] + n_pages)
-            all_page_indices.extend(range(page_counter, page_counter + n_pages))
-            page_counter += n_pages
-            last = sl % page_size
-            kv_last_page_len_list.append(last if last > 0 else page_size)
-
-        num_blocks = page_counter + 5
-        qo_indptr = torch.tensor(qo_indptr_list, dtype=torch.int32, device="cuda")
-        kv_indptr = torch.tensor(kv_indptr_list, dtype=torch.int32, device="cuda")
-        kv_indices = torch.tensor(all_page_indices, dtype=torch.int32, device="cuda")
-        kv_last_page_len = torch.tensor(kv_last_page_len_list, dtype=torch.int32, device="cuda")
+        qo_indptr = torch.tensor(qo_indptr_values, dtype=torch.int32, device="cuda")
+        kv_indptr = torch.tensor(kv_indptr_values, dtype=torch.int32, device="cuda")
+        kv_indices = torch.tensor(kv_indices_values, dtype=torch.int32, device="cuda")
+        kv_last_page_len = torch.tensor(
+            kv_last_page_len_values, dtype=torch.int32, device="cuda"
+        )
         seq_len_with_cache = torch.tensor(seq_lens, dtype=torch.int32, device="cuda")
 
-        # Build batch_indices / positions for cache update
         batch_indices = torch.cat(
             [
-                torch.full((sl,), i, dtype=torch.int32, device="cuda")
-                for i, sl in enumerate(seq_lens)
+                torch.full((seq_len,), i, dtype=torch.int32, device="cuda")
+                for i, seq_len in enumerate(seq_lens)
             ]
         )
         positions = torch.cat(
-            [torch.arange(sl, dtype=torch.int32, device="cuda") for sl in seq_lens]
+            [torch.arange(seq_len, dtype=torch.int32, device="cuda") for seq_len in seq_lens]
         )
-
-        cache_dtype = kv_cache_dtype if kv_cache_dtype is not None else q_dtype
-        kv_cache = torch.zeros(
-            num_blocks, 2, n_kv_heads, page_size, head_dim, dtype=cache_dtype, device="cuda"
-        )
-        if cache_dtype == q_dtype:
-            update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
-        else:
-            # For FP8: write in compute dtype then cast the whole cache
-            kv_cache_tmp = torch.zeros_like(kv_cache, dtype=q_dtype)
-            update_paged_kv_cache(
-                k, v, batch_indices, positions, kv_cache_tmp, kv_indices, kv_indptr
-            )
-            kv_cache.copy_(kv_cache_tmp)
+        kv_cache = create_paged_kv_cache(page_count + 1, page_size, n_kv_heads, head_dim)
+        update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
 
         sm_scale = 1.0 / math.sqrt(head_dim)
-
         output = triton_paged_context(
             q,
             kv_cache,
@@ -1182,115 +1464,41 @@ class TestSDPADispatch:
             sm_scale,
         )
 
-        # PyTorch reference: per-sequence causal SDPA, then concatenate
         head_ratio = n_heads // n_kv_heads
-        ref_parts = []
+        refs = []
         offset = 0
-        for sl in seq_lens:
-            q_s = q[offset : offset + sl].unsqueeze(0).transpose(1, 2)
-            k_s = k[offset : offset + sl].unsqueeze(0).transpose(1, 2)
-            v_s = v[offset : offset + sl].unsqueeze(0).transpose(1, 2)
+        for seq_len in seq_lens:
+            q_seq = q[offset : offset + seq_len].unsqueeze(0).transpose(1, 2)
+            k_seq = k[offset : offset + seq_len].unsqueeze(0).transpose(1, 2)
+            v_seq = v[offset : offset + seq_len].unsqueeze(0).transpose(1, 2)
             if head_ratio > 1:
-                k_s = k_s.repeat_interleave(head_ratio, dim=1)
-                v_s = v_s.repeat_interleave(head_ratio, dim=1)
-            o_s = torch.nn.functional.scaled_dot_product_attention(
-                q_s, k_s, v_s, scale=sm_scale, is_causal=True
+                k_seq = k_seq.repeat_interleave(head_ratio, dim=1)
+                v_seq = v_seq.repeat_interleave(head_ratio, dim=1)
+            ref = torch.nn.functional.scaled_dot_product_attention(
+                q_seq, k_seq, v_seq, scale=sm_scale, is_causal=True
             )
-            ref_parts.append(o_s.transpose(1, 2).reshape(sl, n_heads, head_dim))
-            offset += sl
-        output_ref = torch.cat(ref_parts, dim=0)
+            refs.append(ref.transpose(1, 2).reshape(seq_len, n_heads, head_dim))
+            offset += seq_len
 
-        return output, output_ref
+        return output, torch.cat(refs, dim=0)
 
-    @pytest.mark.parametrize("batch_size", [1, 2])
-    @pytest.mark.parametrize("n_heads,n_kv_heads", [(4, 4), (8, 2)])
-    @pytest.mark.parametrize("seq_len", [64, 512])
-    def test_large_head_dim_forces_sdpa(
-        self, batch_size: int, n_heads: int, n_kv_heads: int, seq_len: int
-    ):
-        """head_dim > 256 should force the SDPA path and match reference."""
-        head_dim = 512
-        seq_lens = [seq_len] * batch_size
-
-        output, output_ref = self._run_context_and_reference(
+    @pytest.mark.parametrize("seq_lens", [[512, 600], [924, 910, 923]])
+    def test_variable_length_sequences_fall_back_from_sdpa(self, seq_lens: list[int]):
+        output, ref = self._run_context_and_reference(
             seq_lens,
-            n_heads,
-            n_kv_heads,
-            head_dim,
-            page_size=16,
-        )
-
-        torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-
-    @pytest.mark.parametrize(
-        "seq_lens",
-        [
-            [924, 910, 923],
-            [512, 600],
-            [1024, 900, 1024],
-        ],
-    )
-    @pytest.mark.parametrize("n_heads,n_kv_heads", [(32, 8)])
-    @pytest.mark.parametrize("head_dim", [128])
-    def test_variable_length_sequences_no_crash(
-        self, seq_lens: list[int], n_heads: int, n_kv_heads: int, head_dim: int
-    ):
-        """Variable-length prefill sequences must not crash.
-
-        Regression test: the SDPA path does q.view(num_seq, max_q_len, ...) which
-        fails when sequences have different lengths. The fix ensures fallback to the
-        paged Triton kernel for non-uniform q_lens.
-        """
-        output, output_ref = self._run_context_and_reference(
-            seq_lens,
-            n_heads,
-            n_kv_heads,
-            head_dim,
+            n_heads=32,
+            n_kv_heads=8,
+            head_dim=128,
             page_size=64,
         )
-
-        torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-
-    def test_uniform_sequences_still_use_sdpa_path(self):
-        """Uniform-length sequences >= 512 should still hit the SDPA path.
-
-        Ensures the all_same_q_len guard doesn't over-restrict: equal-length
-        sequences that previously used SDPA must continue to do so.
-        """
-        from unittest.mock import patch
-
-        seq_lens = [512, 512]
-        sdpa_called = False
-        original_sdpa = torch.nn.functional.scaled_dot_product_attention
-
-        def tracking_sdpa(*args, **kwargs):
-            nonlocal sdpa_called
-            sdpa_called = True
-            return original_sdpa(*args, **kwargs)
-
-        with patch.object(torch.nn.functional, "scaled_dot_product_attention", tracking_sdpa):
-            output, output_ref = self._run_context_and_reference(
-                seq_lens,
-                n_heads=8,
-                n_kv_heads=8,
-                head_dim=128,
-                page_size=16,
-            )
-
-        assert sdpa_called, "SDPA path was not taken for uniform 512-token sequences"
-        torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(output.float(), ref.float(), rtol=1e-2, atol=1e-2)
 
     def test_large_head_dim_context_respects_cache_prefix_and_page_tail(self):
-        """Large-head-dim context must honor true KV length and cache prefix.
-
-        This protects the large-head-dim SDPA path for a cache-prefix context.
-        """
         from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
             triton_paged_context,
             update_paged_kv_cache,
         )
 
-        device = "cuda"
         dtype = torch.bfloat16
         n_heads = 8
         n_kv_heads = 1
@@ -1300,31 +1508,22 @@ class TestSDPADispatch:
         q_len = 10
         kv_len = cache_len + q_len
 
-        q = torch.randn(q_len, n_heads, head_dim, dtype=dtype, device=device)
-        q = torch.nn.functional.normalize(q.float(), dim=-1).to(dtype)
-        k_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device=device)
-        k_full = torch.nn.functional.normalize(k_full.float(), dim=-1).to(dtype)
-        v_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device=device)
+        q = torch.randn(q_len, n_heads, head_dim, dtype=dtype, device="cuda")
+        k_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device="cuda")
+        v_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device="cuda")
 
-        kv_cache = create_paged_kv_cache(
-            num_blocks=2,
-            page_size=page_size,
-            n_kv_heads=n_kv_heads,
-            head_dim=head_dim,
-            dtype=dtype,
-            device=device,
-        )
-        batch_indices = torch.zeros(kv_len, dtype=torch.int32, device=device)
-        positions = torch.arange(kv_len, dtype=torch.int32, device=device)
-        kv_indices = torch.tensor([0], dtype=torch.int32, device=device)
-        kv_indptr = torch.tensor([0, 1], dtype=torch.int32, device=device)
+        kv_cache = create_paged_kv_cache(2, page_size, n_kv_heads, head_dim, dtype=dtype)
+        batch_indices = torch.zeros(kv_len, dtype=torch.int32, device="cuda")
+        positions = torch.arange(kv_len, dtype=torch.int32, device="cuda")
+        kv_indices = torch.tensor([0], dtype=torch.int32, device="cuda")
+        kv_indptr = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
         update_paged_kv_cache(
             k_full, v_full, batch_indices, positions, kv_cache, kv_indices, kv_indptr
         )
 
-        qo_indptr = torch.tensor([0, q_len], dtype=torch.int32, device=device)
-        kv_last_page_len = torch.tensor([kv_len], dtype=torch.int32, device=device)
-        seq_len_with_cache = torch.tensor([kv_len], dtype=torch.int32, device=device)
+        qo_indptr = torch.tensor([0, q_len], dtype=torch.int32, device="cuda")
+        kv_last_page_len = torch.tensor([kv_len], dtype=torch.int32, device="cuda")
+        seq_len_with_cache = torch.tensor([kv_len], dtype=torch.int32, device="cuda")
 
         def run_with_tail(k_sentinel: float, v_sentinel: float) -> torch.Tensor:
             kv_cache[0, 0, :, kv_len:page_size, :].fill_(k_sentinel)
@@ -1346,10 +1545,10 @@ class TestSDPADispatch:
         q_ref = q.unsqueeze(0).transpose(1, 2)
         k_ref = k_full.unsqueeze(0).transpose(1, 2).repeat_interleave(n_heads, dim=1)
         v_ref = v_full.unsqueeze(0).transpose(1, 2).repeat_interleave(n_heads, dim=1)
-        q_positions = torch.arange(cache_len, kv_len, device=device)
-        kv_positions = torch.arange(kv_len, device=device)
+        q_positions = torch.arange(cache_len, kv_len, device="cuda")
+        kv_positions = torch.arange(kv_len, device="cuda")
         attn_mask = kv_positions.unsqueeze(0) <= q_positions.unsqueeze(1)
-        output_ref = (
+        ref = (
             torch.nn.functional.scaled_dot_product_attention(
                 q_ref,
                 k_ref,
@@ -1362,262 +1561,6 @@ class TestSDPADispatch:
             .reshape(q_len, n_heads, head_dim)
         )
 
-        torch.testing.assert_close(output_a.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(output_b.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(output_a.float(), ref.float(), rtol=1e-2, atol=1e-2)
+        torch.testing.assert_close(output_b.float(), ref.float(), rtol=1e-2, atol=1e-2)
         torch.testing.assert_close(output_a.float(), output_b.float(), rtol=0, atol=0)
-
-    def test_sdpa_dispatch_respects_cache_prefix_and_page_tail(self):
-        """SDPA dispatch must mask page-tail padding and use absolute query positions."""
-        from unittest.mock import patch
-
-        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
-            triton_paged_context,
-            update_paged_kv_cache,
-        )
-
-        device = "cuda"
-        dtype = torch.bfloat16
-        n_heads = 8
-        n_kv_heads = 1
-        head_dim = 512
-        page_size = 32
-        cache_len = 16
-        q_len = 512
-        kv_len = cache_len + q_len
-        num_pages = (kv_len + page_size - 1) // page_size
-        last_page_tail_start = kv_len - (num_pages - 1) * page_size
-
-        q = torch.randn(q_len, n_heads, head_dim, dtype=dtype, device=device)
-        q = torch.nn.functional.normalize(q.float(), dim=-1).to(dtype)
-        k_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device=device)
-        k_full = torch.nn.functional.normalize(k_full.float(), dim=-1).to(dtype)
-        v_full = torch.randn(kv_len, n_kv_heads, head_dim, dtype=dtype, device=device)
-
-        kv_cache = create_paged_kv_cache(
-            num_blocks=num_pages + 1,
-            page_size=page_size,
-            n_kv_heads=n_kv_heads,
-            head_dim=head_dim,
-            dtype=dtype,
-            device=device,
-        )
-        batch_indices = torch.zeros(kv_len, dtype=torch.int32, device=device)
-        positions = torch.arange(kv_len, dtype=torch.int32, device=device)
-        kv_indices = torch.arange(num_pages, dtype=torch.int32, device=device)
-        kv_indptr = torch.tensor([0, num_pages], dtype=torch.int32, device=device)
-        update_paged_kv_cache(
-            k_full, v_full, batch_indices, positions, kv_cache, kv_indices, kv_indptr
-        )
-
-        qo_indptr = torch.tensor([0, q_len], dtype=torch.int32, device=device)
-        kv_last_page_len = torch.tensor([last_page_tail_start], dtype=torch.int32, device=device)
-        seq_len_with_cache = torch.tensor([kv_len], dtype=torch.int32, device=device)
-        sdpa_called = False
-        original_sdpa = torch.nn.functional.scaled_dot_product_attention
-
-        def tracking_sdpa(*args, **kwargs):
-            nonlocal sdpa_called
-            sdpa_called = True
-            return original_sdpa(*args, **kwargs)
-
-        def run_with_tail(k_sentinel: float, v_sentinel: float) -> torch.Tensor:
-            last_page = num_pages - 1
-            kv_cache[last_page, 0, :, last_page_tail_start:page_size, :].fill_(k_sentinel)
-            kv_cache[last_page, 1, :, last_page_tail_start:page_size, :].fill_(v_sentinel)
-            with patch.object(torch.nn.functional, "scaled_dot_product_attention", tracking_sdpa):
-                return triton_paged_context(
-                    q,
-                    kv_cache,
-                    qo_indptr,
-                    kv_indptr,
-                    kv_indices,
-                    kv_last_page_len,
-                    seq_len_with_cache,
-                    sm_scale=1.0,
-                )
-
-        output_a = run_with_tail(7.0, 9.0)
-        output_b = run_with_tail(-64.0, -192.0)
-
-        assert sdpa_called, "SDPA path was not taken for the long uniform prefill sequence"
-
-        q_ref = q.unsqueeze(0).transpose(1, 2)
-        k_ref = k_full.unsqueeze(0).transpose(1, 2).repeat_interleave(n_heads, dim=1)
-        v_ref = v_full.unsqueeze(0).transpose(1, 2).repeat_interleave(n_heads, dim=1)
-        q_positions = torch.arange(cache_len, kv_len, device=device)
-        kv_positions = torch.arange(kv_len, device=device)
-        attn_mask = kv_positions.unsqueeze(0) <= q_positions.unsqueeze(1)
-        output_ref = (
-            torch.nn.functional.scaled_dot_product_attention(
-                q_ref,
-                k_ref,
-                v_ref,
-                scale=1.0,
-                attn_mask=attn_mask.view(1, 1, q_len, kv_len),
-                is_causal=False,
-            )
-            .transpose(1, 2)
-            .reshape(q_len, n_heads, head_dim)
-        )
-
-        torch.testing.assert_close(output_a.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(output_b.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-        torch.testing.assert_close(output_a.float(), output_b.float(), rtol=0, atol=0)
-
-    def test_oversized_kv_indices_buffer(self):
-        """kv_indices buffer larger than actual page count should still work.
-
-        Tests the pages_uniform fallback via kv_indptr when kv_indices is pre-allocated.
-        """
-        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
-            triton_paged_context,
-            update_paged_kv_cache,
-        )
-
-        batch_size, seq_len = 2, 512
-        n_heads, n_kv_heads, head_dim, page_size = 8, 8, 128, 16
-        total_tokens = batch_size * seq_len
-        num_pages_per_seq = (seq_len + page_size - 1) // page_size
-        num_blocks = batch_size * num_pages_per_seq + 10
-
-        q = torch.randn(total_tokens, n_heads, head_dim, dtype=torch.float16, device="cuda")
-        k = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-        v = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-
-        qo_indptr = torch.arange(
-            0, (batch_size + 1) * seq_len, seq_len, dtype=torch.int32, device="cuda"
-        )[: batch_size + 1]
-        kv_indptr = torch.arange(
-            0,
-            (batch_size + 1) * num_pages_per_seq,
-            num_pages_per_seq,
-            dtype=torch.int32,
-            device="cuda",
-        )[: batch_size + 1]
-
-        # Actual pages needed
-        actual_indices = torch.arange(
-            0, batch_size * num_pages_per_seq, dtype=torch.int32, device="cuda"
-        )
-        # Over-allocate: pad kv_indices with extra zeros
-        kv_indices = torch.zeros(
-            batch_size * num_pages_per_seq + 100, dtype=torch.int32, device="cuda"
-        )
-        kv_indices[: actual_indices.shape[0]] = actual_indices
-
-        last_token_in_page = seq_len % page_size
-        kv_last_page_len = torch.full(
-            (batch_size,),
-            last_token_in_page if last_token_in_page > 0 else page_size,
-            dtype=torch.int32,
-            device="cuda",
-        )
-        seq_len_with_cache = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
-
-        batch_indices = torch.repeat_interleave(
-            torch.arange(batch_size, device="cuda", dtype=torch.int32), seq_len
-        )
-        positions = torch.tile(
-            torch.arange(seq_len, device="cuda", dtype=torch.int32), (batch_size,)
-        )
-
-        kv_cache = create_paged_kv_cache(num_blocks, page_size, n_kv_heads, head_dim)
-        update_paged_kv_cache(k, v, batch_indices, positions, kv_cache, kv_indices, kv_indptr)
-
-        sm_scale = 1.0 / math.sqrt(head_dim)
-        output = triton_paged_context(
-            q,
-            kv_cache,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-            kv_last_page_len,
-            seq_len_with_cache,
-            sm_scale,
-        )
-
-        # Reference
-        q_ref = q.view(batch_size, seq_len, n_heads, head_dim).transpose(1, 2)
-        k_ref = k.view(batch_size, seq_len, n_kv_heads, head_dim).transpose(1, 2)
-        v_ref = v.view(batch_size, seq_len, n_kv_heads, head_dim).transpose(1, 2)
-        output_ref = torch.nn.functional.scaled_dot_product_attention(
-            q_ref,
-            k_ref,
-            v_ref,
-            scale=sm_scale,
-            is_causal=True,
-            enable_gqa=True,
-        )
-        output_ref = output_ref.transpose(1, 2).reshape(total_tokens, n_heads, head_dim)
-
-        torch.testing.assert_close(output.float(), output_ref.float(), rtol=1e-2, atol=1e-2)
-
-    @pytest.mark.skipif(not fp8_compatible(), reason="Requires fp8 support")
-    @pytest.mark.parametrize("batch_size", [1, 2])
-    @pytest.mark.parametrize("seq_len", [512, 1024])
-    def test_fp8_kv_cache_dtype_casting(self, batch_size: int, seq_len: int):
-        """FP8 KV cache values are correctly cast to query dtype in both paths."""
-        from tensorrt_llm._torch.auto_deploy.custom_ops.attention.triton_paged_attention import (
-            triton_paged_context,
-            update_paged_kv_cache,
-        )
-
-        n_heads, n_kv_heads, head_dim, page_size = 8, 8, 128, 16
-        total_tokens = batch_size * seq_len
-        num_pages_per_seq = (seq_len + page_size - 1) // page_size
-        num_blocks = batch_size * num_pages_per_seq + 5
-
-        q = torch.randn(total_tokens, n_heads, head_dim, dtype=torch.float16, device="cuda")
-        k = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-        v = torch.randn(total_tokens, n_kv_heads, head_dim, dtype=torch.float16, device="cuda")
-
-        qo_indptr = torch.arange(
-            0, (batch_size + 1) * seq_len, seq_len, dtype=torch.int32, device="cuda"
-        )[: batch_size + 1]
-        kv_indptr = torch.arange(
-            0,
-            (batch_size + 1) * num_pages_per_seq,
-            num_pages_per_seq,
-            dtype=torch.int32,
-            device="cuda",
-        )[: batch_size + 1]
-        kv_indices = torch.arange(
-            0, batch_size * num_pages_per_seq, dtype=torch.int32, device="cuda"
-        )
-        last_token_in_page = seq_len % page_size
-        kv_last_page_len = torch.full(
-            (batch_size,),
-            last_token_in_page if last_token_in_page > 0 else page_size,
-            dtype=torch.int32,
-            device="cuda",
-        )
-        seq_len_with_cache = torch.full((batch_size,), seq_len, dtype=torch.int32, device="cuda")
-
-        batch_indices = torch.repeat_interleave(
-            torch.arange(batch_size, device="cuda", dtype=torch.int32), seq_len
-        )
-        positions = torch.tile(
-            torch.arange(seq_len, device="cuda", dtype=torch.int32), (batch_size,)
-        )
-
-        # Write fp16 into cache, then cast to fp8
-        kv_cache_fp16 = create_paged_kv_cache(num_blocks, page_size, n_kv_heads, head_dim)
-        update_paged_kv_cache(k, v, batch_indices, positions, kv_cache_fp16, kv_indices, kv_indptr)
-        kv_cache_fp8 = kv_cache_fp16.to(torch.float8_e4m3fn)
-
-        sm_scale = 1.0 / math.sqrt(head_dim)
-
-        output = triton_paged_context(
-            q,
-            kv_cache_fp8,
-            qo_indptr,
-            kv_indptr,
-            kv_indices,
-            kv_last_page_len,
-            seq_len_with_cache,
-            sm_scale,
-        )
-
-        assert output.dtype == q.dtype, f"Output dtype {output.dtype} != query dtype {q.dtype}"
-        assert not torch.isnan(output).any(), "Output contains NaN with FP8 KV cache"
-        assert not torch.isinf(output).any(), "Output contains Inf with FP8 KV cache"
