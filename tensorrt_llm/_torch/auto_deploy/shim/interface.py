@@ -835,6 +835,10 @@ class CachedSequenceInterface:
         if not self.needs_resize():
             return
 
+        tokens_per_block = self._kv_cache_manager.tokens_per_block
+        current_max_tokens = self._kv_cache_manager.get_max_resource_count() * tokens_per_block
+        min_forward_tokens = self.info.estimate_cache_tokens_per_forward()
+
         # Calculate bytes-per-token for paged (resizable) resources
         paged_bytes_per_token = sum(
             h.bytes_per_token for h in self._resource_lookup.values() if h.is_paged
@@ -860,13 +864,23 @@ class CachedSequenceInterface:
             free_mem - non_paged_bytes_total - mem_exclude
         ) * free_gpu_memory_fraction
         max_tokens_optimal = int(mem_for_paged_optimal // paged_bytes_per_token)
+        if max_tokens_optimal < min_forward_tokens:
+            ad_logger.warning(
+                "Keeping conservative KV cache because the memory estimate cannot fit one "
+                f"max-token forward pass: computed_max_tokens={max_tokens_optimal}, "
+                f"min_forward_tokens={min_forward_tokens}, "
+                f"current_max_tokens={current_max_tokens}, "
+                f"tokens_per_block={tokens_per_block}."
+            )
+            max_tokens_optimal = max(current_max_tokens, min_forward_tokens)
 
         # Create new cache manager with optimal capacity
         cache_stats = self._create_kv_cache_manager(max_tokens=max_tokens_optimal)
         max_tokens_final = cache_stats["max_tokens"]
 
         # Log resulting memory information
-        total_cache_bytes = mem_for_paged_optimal + non_paged_bytes_total
+        paged_cache_bytes_final = max_tokens_final * paged_bytes_per_token
+        total_cache_bytes = paged_cache_bytes_final + non_paged_bytes_total
         ad_logger.info(
             f"Resize mem info: free_mem={bytes_to(free_mem, unit='GB'):.2f}GB, "
             f"free_gpu_memory_fraction={free_gpu_memory_fraction}, "
@@ -874,7 +888,7 @@ class CachedSequenceInterface:
         )
         ad_logger.info(
             f"Final cache mem: max_tokens={max_tokens_final}, "
-            f"paged={bytes_to(mem_for_paged_optimal, unit='GB'):.2f}GB, "
+            f"paged={bytes_to(paged_cache_bytes_final, unit='GB'):.2f}GB, "
             f"non_paged={bytes_to(non_paged_bytes_total, unit='GB'):.2f}GB, "
             f"total={bytes_to(total_cache_bytes, unit='GB'):.2f}GB"
         )

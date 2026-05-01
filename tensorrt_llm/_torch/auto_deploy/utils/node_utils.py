@@ -963,7 +963,9 @@ def get_all_layer_subgraphs(
     # Pre-compute weight-to-consumer mapping for O(1) weight node lookup
     _precompute_weight_node_mapping(gm)
 
-    # Cache weight shapes for all linear nodes
+    # Cache weight shapes for all linear nodes. Some linear-like nodes may not
+    # own a graph parameter/buffer weight; keep them in the linear history since
+    # layer-boundary detection relies on those indices staying aligned.
     for lin_node in linear_nodes:
         if "lin_node_shape" not in lin_node.meta:
             shape = get_weight_shape(lin_node)
@@ -991,7 +993,10 @@ def get_all_layer_subgraphs(
 
     # Find the embedding size from the first linear node.
     if embd is None:
-        embd = get_weight_shape(linear_nodes[0], dim=-1)
+        for lin_node in linear_nodes:
+            embd = get_weight_shape(lin_node, dim=-1)
+            if embd is not None:
+                break
     if embd is None:
         raise ValueError("Failed to extract embedding size from first linear node")
 
@@ -1395,12 +1400,16 @@ def get_weight_shape(node: Node, dim: Optional[int] = None) -> Optional[Union[in
     found, s = WeightBiasInfoCache.get_weight_shape(node)
     if not found:
         # Not in cache or caching not enabled - compute the shape
-        s = list(shape(extract_weight_nodes(node).weights[0].node))
-        if len(s) == 0:
+        weight_nodes = extract_weight_nodes(node).weights
+        if len(weight_nodes) == 0:
             s = None
-        elif is_fp4_op(node):
-            # FP4 weights are packed as uint8 type with 2 FP4 values per element
-            s[-1] *= 2
+        else:
+            s = list(shape(weight_nodes[0].node))
+            if len(s) == 0:
+                s = None
+            elif is_fp4_op(node):
+                # FP4 weights are packed as uint8 type with 2 FP4 values per element
+                s[-1] *= 2
         # Store in cache if caching is enabled
         WeightBiasInfoCache.set_weight_shape(node, s)
 
@@ -1462,6 +1471,9 @@ def get_layer_after_linear_node(
     def boundary_condition(node: Node, dim: int) -> bool:
         if match_on_shapes:
             if is_any_lin_op(node):
+                lin_node_shape = node.meta.get("lin_node_shape")
+                if lin_node_shape is None:
+                    return False
                 # MLA latent projections like q_b_proj can map back to the embedding width while
                 # still feeding the downstream MLA op. Those are internal attention projections,
                 # not true layer boundaries.
@@ -1471,7 +1483,7 @@ def get_layer_after_linear_node(
                     attr_next="users",
                     include_root=False,
                 )
-                return node.meta["lin_node_shape"][dim] == embd and feeds_mla is None
+                return lin_node_shape[dim] == embd and feeds_mla is None
             return (
                 is_any_moe_op(node)
                 or is_op(node, ops=[torch.ops.aten.sym_size, torch.ops.aten.bmm])
@@ -1488,15 +1500,18 @@ def get_layer_after_linear_node(
     def filter_condition(node: Node, dim: int) -> bool:
         if match_on_shapes:
             if is_any_lin_op(node):
+                lin_node_shape = node.meta.get("lin_node_shape")
+                if lin_node_shape is None:
+                    return False
                 if dim == -1:
-                    in_dim = node.meta["lin_node_shape"][dim]
+                    in_dim = lin_node_shape[dim]
                     if in_dim == embd:
                         return True
                     if in_eagle_drafter and in_dim == 2 * embd:
                         # Eagle drafts feed attention with 2h-wide q/k/v inputs.
                         return any(is_any_attention_op(u) for u in node.users)
                     return False
-                return node.meta["lin_node_shape"][dim] == embd
+                return lin_node_shape[dim] == embd
             return False
         else:
             return is_any_lin_op(node)
@@ -1560,9 +1575,10 @@ def get_layer_after_linear_node(
     )
 
     # Get all opening linear nodes
-    opening_linear_nodes = list(
+    all_opening_linear_nodes = list(
         filtered_nodes(backward_subgraph, lambda n: filter_condition(n, dim=-1))
     )
+    opening_linear_nodes = all_opening_linear_nodes
 
     if enforce_strict_linear_history:
         # opening nodes must succeed last terminating node
@@ -1577,7 +1593,7 @@ def get_layer_after_linear_node(
     interior_nodes = [
         n
         for n in set(backward_subgraph).union(forward_subgraph)
-        if n not in set(opening_linear_nodes).union([terminating_linear_node])
+        if n not in set(all_opening_linear_nodes).union([terminating_linear_node])
     ]
     ssm_nodes = list(filtered_nodes(interior_nodes, is_any_ssm_op))
     delta_nodes = list(filtered_nodes(interior_nodes, is_any_delta_op))

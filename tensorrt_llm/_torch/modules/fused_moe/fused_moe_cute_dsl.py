@@ -25,12 +25,24 @@ from tensorrt_llm.models.modeling_utils import QuantAlgo
 
 from ...autotuner import (AutoTuner, ConstraintSpec, DynamicTensorSpec,
                           OptimizationProfile, TunableRunner, TuningConfig)
-from ...custom_ops.cute_dsl_custom_ops import (
-    GroupedGemmInputsHelper,
-    Sm100BlockScaledContiguousGatherGroupedGemmSwigluFusionRunner,
-    Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
-    Sm100BlockScaledContiguousGroupedGemmRunner,
-    Sm100BlockScaledContiguousGroupedGemmSwigluFusionRunner)
+from ...custom_ops.cute_dsl_custom_ops import GroupedGemmInputsHelper
+
+try:
+    from ...custom_ops.cute_dsl_custom_ops import (
+        Sm100BlockScaledContiguousGatherGroupedGemmSwigluFusionRunner,
+        Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
+        Sm100BlockScaledContiguousGroupedGemmRunner,
+        Sm100BlockScaledContiguousGroupedGemmSwigluFusionRunner,
+    )
+
+    _SM100_CUTEDSL_MOE_RUNNERS = (
+        Sm100BlockScaledContiguousGroupedGemmRunner,
+        Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
+        Sm100BlockScaledContiguousGroupedGemmSwigluFusionRunner,
+        Sm100BlockScaledContiguousGatherGroupedGemmSwigluFusionRunner,
+    )
+except ImportError:
+    _SM100_CUTEDSL_MOE_RUNNERS = ()
 from ...distributed import allgather
 from ...model_config import ModelConfig
 from ...utils import (AuxStreamType, EventType, Fp4QuantizedTensor,
@@ -322,13 +334,8 @@ class CuteDslFusedMoENvfp4Runner(TunableRunner):
             return True
 
         for runner, tactic in comb:
-            if isinstance(
-                    runner,
-                (Sm100BlockScaledContiguousGroupedGemmRunner,
-                 Sm100BlockScaledContiguousGroupedGemmFinalizeFusionRunner,
-                 Sm100BlockScaledContiguousGroupedGemmSwigluFusionRunner,
-                 Sm100BlockScaledContiguousGatherGroupedGemmSwigluFusionRunner
-                 )):
+            if _SM100_CUTEDSL_MOE_RUNNERS and isinstance(
+                    runner, _SM100_CUTEDSL_MOE_RUNNERS):
                 mma_tiler_mn, *_ = tactic
                 if mma_tiler_mn[0] != tile_size:
                     return False

@@ -2970,6 +2970,15 @@ def _shard_qk_norm(
 
         ad_logger.debug(f"Found QK norm {user_node.name} with upstream projection: {upstream_proj}")
 
+        rmsnorm_input_val = rmsnorm_input.meta.get("val")
+        rmsnorm_input_shape = getattr(rmsnorm_input_val, "shape", None)
+        if rmsnorm_input_shape is not None and len(rmsnorm_input_shape) >= 4:
+            ad_logger.debug(
+                f"Skipping {user_node.name} with input shape {rmsnorm_input_shape} "
+                "(per-head QK norm)"
+            )
+            continue
+
         # Try to get the parameter
         try:
             param = gm.get_parameter(weight_key)
